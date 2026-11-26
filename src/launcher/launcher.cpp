@@ -19,6 +19,7 @@
 #include <shellapi.h>
 #include <appmodel.h>
 #include <tlhelp32.h>
+#include <winhttp.h>
 #include <string>
 #include <vector>
 #include <set>
@@ -26,7 +27,7 @@
 #include "resource.h"
 
 #define APP_NAME      L"Telegram Liquid Glass"
-#define APP_VERSION   L"1.0.0"
+#define APP_VERSION   L"1.1.0"
 #define APP_PUBLISHER L"Dehearted"
 #define APP_URL       L"https://github.com/Dehearted/telegram-liquid-glass"
 static const wchar_t kStoreFamily[] = L"TelegramMessengerLLP.TelegramDesktop_t4vj0pshhgkwm";
@@ -435,8 +436,70 @@ static bool Uninstall(HWND owner) {
     return true;
 }
 
+// ---------------------------------------------------------------- update check
+// Only the setup window checks (one request to the GitHub releases API when it
+// opens); the background helper never goes online.
+#define WM_APP_UPDATE (WM_APP + 1)
+static std::wstring g_latestTag;
+
+static std::vector<int> ParseVersion(const std::wstring& s) {
+    std::vector<int> v;
+    size_t i = (!s.empty() && (s[0] == L'v' || s[0] == L'V')) ? 1 : 0;
+    while (i < s.size() && iswdigit(s[i])) {
+        int n = 0;
+        while (i < s.size() && iswdigit(s[i])) n = n * 10 + (s[i++] - L'0');
+        v.push_back(n);
+        if (i < s.size() && s[i] == L'.') i++; else break;
+    }
+    return v;
+}
+static bool IsNewer(const std::wstring& latest, const std::wstring& current) {
+    std::vector<int> a = ParseVersion(latest), b = ParseVersion(current);
+    if (a.empty()) return false;
+    while (a.size() < b.size()) a.push_back(0);
+    while (b.size() < a.size()) b.push_back(0);
+    return a > b;
+}
+
+static std::string FetchLatestRelease(HINTERNET c) {
+    std::string body;
+    HINTERNET r = WinHttpOpenRequest(c, L"GET", L"/repos/Dehearted/telegram-liquid-glass/releases/latest", nullptr,
+                                     WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE);
+    if (!r) return body;
+    WinHttpSetTimeouts(r, 10000, 10000, 10000, 15000);
+    DWORD status = 0, n = sizeof status;
+    if (WinHttpSendRequest(r, L"Accept: application/vnd.github+json\r\n", (DWORD)-1, nullptr, 0, 0, 0) &&
+        WinHttpReceiveResponse(r, nullptr) &&
+        WinHttpQueryHeaders(r, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, nullptr, &status, &n, nullptr) && status == 200) {
+        char buf[4096];
+        DWORD got = 0;
+        while (body.size() < 256 * 1024 && WinHttpReadData(r, buf, sizeof buf, &got) && got) body.append(buf, got);
+    }
+    WinHttpCloseHandle(r);
+    return body;
+}
+
+static DWORD WINAPI UpdateCheckThread(LPVOID wnd) {
+    std::string body;
+    HINTERNET s = WinHttpOpen(L"TelegramLiquidGlass/" APP_VERSION, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, nullptr, nullptr, 0);
+    HINTERNET c = s ? WinHttpConnect(s, L"api.github.com", INTERNET_DEFAULT_HTTPS_PORT, 0) : nullptr;
+    for (int attempt = 0; c && attempt < 2 && body.empty(); attempt++) body = FetchLatestRelease(c);   // the first try can time out on a cold network
+    if (c) WinHttpCloseHandle(c);
+    if (s) WinHttpCloseHandle(s);
+    size_t p = body.find("\"tag_name\"");
+    if (p == std::string::npos) return 0;
+    p = body.find('"', body.find(':', p));
+    size_t e = p == std::string::npos ? p : body.find('"', p + 1);
+    if (e == std::string::npos || e - p > 40) return 0;
+    std::wstring tag(body.begin() + p + 1, body.begin() + e);
+    if (!IsNewer(tag, APP_VERSION)) return 0;
+    g_latestTag = tag;
+    PostMessageW((HWND)wnd, WM_APP_UPDATE, 0, 0);
+    return 0;
+}
+
 // ---------------------------------------------------------------- window
-enum { ID_STATUS = 100, ID_INSTALL, ID_UNINSTALL, ID_BLUR, ID_TRANS, ID_TRANSLBL, ID_RESTART, ID_THEME, ID_FIXTRANS, ID_HELP };
+enum { ID_STATUS = 100, ID_INSTALL, ID_UNINSTALL, ID_BLUR, ID_TRANS, ID_TRANSLBL, ID_RESTART, ID_THEME, ID_FIXTRANS, ID_HELP, ID_UPDATE };
 static HFONT g_font, g_bold;
 static HWND g_wnd;
 
@@ -476,8 +539,8 @@ static HWND Ctl(const wchar_t* cls, const wchar_t* text, DWORD style, int x, int
 static const wchar_t kHelp[] =
     L"After installing, in Telegram:\r\n"
     L"1.  Settings > Advanced > ANGLE graphics backend: Direct3D 11 (Auto also works). Telegram restarts.\r\n"
-    L"2.  Settings > Chat Settings > Choose from file: pick LiquidGlass.tdesktop-theme "
-    L"(\"Show theme file\" opens its folder), then press \"Keep changes\".";
+    L"2.  Send LiquidGlass.tdesktop-theme to your Saved Messages (\"Show theme file\" opens its folder), "
+    L"click it, press \"Apply this theme\", then \"Keep changes\". Updating from 1.0? Apply the new theme again.";
 
 static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     switch (m) {
@@ -490,7 +553,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         ncm.lfMessageFont.lfWeight = FW_SEMIBOLD;
         ncm.lfMessageFont.lfHeight = MulDiv(ncm.lfMessageFont.lfHeight, 14, 10);
         g_bold = CreateFontIndirectW(&ncm.lfMessageFont);
-        HWND title = Ctl(L"STATIC", APP_NAME, 0, 20, 14, 440, 30, 0);
+        HWND title = Ctl(L"STATIC", APP_NAME, 0, 20, 14, 270, 30, 0);
         SendMessageW(title, WM_SETFONT, (WPARAM)g_bold, TRUE);
         Ctl(L"STATIC", L"See-through frosted glass for Telegram Desktop.", 0, 20, 46, 440, 20, 0);
         Ctl(L"STATIC", L"Telegram:\r\nLiquid Glass:\r\nTransparency effects:", SS_LEFT, 20, 78, 170, 60, 0);
@@ -508,10 +571,16 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         Ctl(L"BUTTON", L"Show theme file", BS_PUSHBUTTON, 20, 308, 160, 28, ID_THEME);
         Ctl(L"BUTTON", L"Help / project page", BS_PUSHBUTTON, 190, 308, 170, 28, ID_HELP);
         Ctl(L"STATIC", kHelp, SS_LEFT, 20, 352, 440, 130, 0);
+        ShowWindow(Ctl(L"BUTTON", L"", BS_PUSHBUTTON, 300, 16, 160, 28, ID_UPDATE), SW_HIDE);
         LoadSettingsIntoUi();
         RefreshStatus();
+        if (HANDLE t = CreateThread(nullptr, 0, UpdateCheckThread, h, 0, nullptr)) CloseHandle(t);
         return 0;
     }
+    case WM_APP_UPDATE:
+        SetText(ID_UPDATE, L"Update: " + g_latestTag);
+        ShowWindow(GetDlgItem(h, ID_UPDATE), SW_SHOW);
+        return 0;
     case WM_CTLCOLORSTATIC:
         SetBkMode((HDC)w, TRANSPARENT);
         return (LRESULT)GetSysColorBrush(COLOR_WINDOW);
@@ -550,6 +619,9 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         }
         case ID_HELP:
             ShellExecuteW(h, L"open", APP_URL, nullptr, nullptr, SW_SHOWNORMAL);
+            break;
+        case ID_UPDATE:
+            ShellExecuteW(h, L"open", APP_URL L"/releases/latest", nullptr, nullptr, SW_SHOWNORMAL);
             break;
         case ID_FIXTRANS:
             TurnOnTransparencyEffects();

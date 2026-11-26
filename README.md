@@ -19,7 +19,7 @@
 ## Features
 
 - **Truly transparent.** Not a fake wallpaper: whatever is behind Telegram shows through, blurred live.
-- **Everything glass:** chat list, chat background, message bubbles, header, input bar, menus, Settings and every dialog.
+- **Everything glass:** chat list, chat background, message bubbles, header, input bar, right-click and pop-up menus, tooltips, Settings and every dialog.
 - **Photos, stickers, emoji, avatars and text stay fully solid and sharp.**
 - **Fast.** Runs on the GPU, the same way Telegram draws itself. No lag, even at high refresh rates.
 - **Adjustable:** strong blur, light blur or clear glass, plus a transparency slider. Changes apply instantly.
@@ -39,7 +39,7 @@ Nothing else is needed: no Windhawk, no other tools.
 2. Run it and click **Install**. When it asks, let it restart Telegram.
    - Windows may show *"Windows protected your PC"* because the app is new and not code-signed. Click **More info → Run anyway**.
 3. In Telegram, open **Settings → Advanced → ANGLE graphics backend** and choose **Direct3D 11** (Auto also works). Telegram restarts.
-4. In Telegram, open **Settings → Chat Settings → Choose from file**, pick **`LiquidGlass.tdesktop-theme`**, then press **Keep changes**.
+4. Apply the theme: send **`LiquidGlass.tdesktop-theme`** to your **Saved Messages** in Telegram, click it, press **Apply this theme**, then **Keep changes**. (Older Telegram versions also have *Settings → Chat Settings → Choose from file*.)
    - The setup app's **Show theme file** button opens the folder that contains it. It is also attached to every release.
 
 That's it. Telegram is glass from now on, every time you start it.
@@ -72,8 +72,12 @@ Telegram Liquid Glass loads a small engine (`TelegramLiquidGlass.dll`) into Tele
 2. When Telegram creates its window surface, the engine gives Telegram an off-screen surface instead.
 3. For every frame, a tiny **GPU shader** turns the key colors into see-through glass. Antialiased edges of text and icons are blended correctly, and photos and other content are left untouched. The result is presented with real transparency through DirectComposition.
 4. Windows blurs whatever is behind the window and puts the glass frame on top.
+5. A pixel only counts as glass when it is part of a glass area, so dark pixels in photos, stickers and avatars that happen to share a glass colour stay solid. Fades between two glass surfaces, and the soft shadows around panels, are recognised too, so dialogs and menus open without flashing solid.
+6. Right-click menus and tooltips are separate windows that Telegram draws on the CPU. The engine runs the same transform on their image, and each part of the menu gets its own small rounded blur window underneath, so the blur follows the menu's shape.
 
 A small background helper (`TelegramLiquidGlass.exe --watch`, started when you sign in) notices when Telegram starts and loads the engine before Telegram creates its window. It is tiny: about 14 MB of memory and well under 1% of one CPU core. If the helper isn't running, Telegram simply starts normally without glass; it is never blocked from opening.
+
+The setup app checks GitHub once when you open it and shows an **Update** button when a newer release exists. The background helper never goes online.
 
 Files live in `%LOCALAPPDATA%\Programs\TelegramLiquidGlass`: `settings.ini` holds your settings, and `setup.log` and `engine.log` help with troubleshooting.
 
@@ -89,9 +93,10 @@ Files live in `%LOCALAPPDATA%\Programs\TelegramLiquidGlass`: `settings.ini` hold
 
 ## Known limitations
 
-- Right-click and pop-up menus are separate windows and stay solid.
 - The photo/video viewer and calls are not glass.
 - Telegram has to be restarted after installing or updating.
+- When a dialog fades in over a photo, the photo shows through the dialog for a split second.
+- **Updating from 1.0:** apply the new `LiquidGlass.tdesktop-theme` again (install step 4). Menus need the new theme to become glass.
 
 ## Build from source
 

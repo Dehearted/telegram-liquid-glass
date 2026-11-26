@@ -49,13 +49,13 @@ foreach ($c in "$mh/src/buffer.c", "$mh/src/hook.c", "$mh/src/trampoline.c", "$m
 # Engine DLL (static C++ runtime, so it has no dependencies)
 Run $cxx ($common + @('-std=c++20', '-shared', '-static', "-I$mh/include",
     'src/engine/engine.cpp') + $objs + @('-o', 'build/TelegramLiquidGlass.dll',
-    '-luser32', '-lgdi32', '-ldwmapi', '-ld3d11', '-ldxgi', '-ldcomp', '-Wl,--no-insert-timestamp', '-s'))
+    '-luser32', '-lgdi32', '-ldwmapi', '-ld3d11', '-ldxgi', '-ldcomp', '-lcomctl32', '-Wl,--no-insert-timestamp', '-s'))
 
 # Launcher / installer with the engine and theme embedded
 Run $rc @('-i', 'src/launcher/launcher.rc', '-o', 'build/obj/launcher.res.o', '-O', 'coff')
 Run $cxx ($common + @('-std=c++20', '-static', '-mwindows', '-municode',
     'src/launcher/launcher.cpp', 'build/obj/launcher.res.o', '-o', 'dist/TelegramLiquidGlass.exe',
-    '-luser32', '-lgdi32', '-lshell32', '-lole32', '-lcomctl32', '-ladvapi32', '-lkernel32', '-Wl,--no-insert-timestamp', '-s'))
+    '-luser32', '-lgdi32', '-lshell32', '-lole32', '-lcomctl32', '-ladvapi32', '-lwinhttp', '-lkernel32', '-Wl,--no-insert-timestamp', '-s'))
 
 Copy-Item theme/LiquidGlass.tdesktop-theme dist/ -Force
 $h = (Get-FileHash dist/TelegramLiquidGlass.exe -Algorithm SHA256).Hash
