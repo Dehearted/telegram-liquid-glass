@@ -7,8 +7,8 @@ IDR_THEME   RCDATA  "../../theme/LiquidGlass.tdesktop-theme"
 CREATEPROCESS_MANIFEST_RESOURCE_ID RT_MANIFEST "launcher.manifest"
 
 VS_VERSION_INFO VERSIONINFO
- FILEVERSION     1,0,0,0
- PRODUCTVERSION  1,0,0,0
+ FILEVERSION     1,1,0,0
+ PRODUCTVERSION  1,1,0,0
  FILEOS          VOS_NT_WINDOWS32
  FILETYPE        VFT_APP
 BEGIN
@@ -18,12 +18,12 @@ BEGIN
     BEGIN
       VALUE "CompanyName",      "Dehearted"
       VALUE "FileDescription",  "Telegram Liquid Glass"
-      VALUE "FileVersion",      "1.0.0"
+      VALUE "FileVersion",      "1.1.0"
       VALUE "InternalName",     "TelegramLiquidGlass"
       VALUE "LegalCopyright",   "Copyright (C) 2026 Dehearted. GPL-3.0."
       VALUE "OriginalFilename", "TelegramLiquidGlass.exe"
       VALUE "ProductName",      "Telegram Liquid Glass"
-      VALUE "ProductVersion",   "1.0.0"
+      VALUE "ProductVersion",   "1.1.0"
     END
   END
   BLOCK "VarFileInfo"

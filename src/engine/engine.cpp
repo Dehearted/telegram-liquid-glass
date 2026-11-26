@@ -32,8 +32,8 @@ PCWSTR Wh_GetStringSetting(PCWSTR name) {
 }
 void Wh_FreeStringSetting(PCWSTR s) { free((void*)s); }
 int Wh_GetIntSetting(PCWSTR name) {
-    // Missing value -> the documented default (only "transparency" is numeric).
-    return (int)GetPrivateProfileIntW(L"glass", name, 100, g_ini);
+    // Missing value -> the documented default (100 for "transparency", else 0).
+    return (int)GetPrivateProfileIntW(L"glass", name, wcscmp(name, L"transparency") ? 0 : 100, g_ini);
 }
 
 BOOL Wh_SetFunctionHook(void* target, void* hook, void** original) {
@@ -114,6 +114,7 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID) {
         if (slash) slash[1] = 0;
         swprintf(g_ini, MAX_PATH, L"%lssettings.ini", g_dir);
         swprintf(g_log, MAX_PATH, L"%lsengine.log", g_dir);
+        wcscpy(g_dumpDir, g_dir);
         // Keep the log small: start fresh when it grows past 256 KB.
         WIN32_FILE_ATTRIBUTE_DATA a;
         if (GetFileAttributesExW(g_log, GetFileExInfoStandard, &a) && a.nFileSizeLow > 256 * 1024) DeleteFileW(g_log);

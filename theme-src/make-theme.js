@@ -25,6 +25,7 @@ const K = {
   FIELD:   '#141a23', // input fields
   BOX:     '#0f141c', // boxes / dialogs, emoji panel
   SERVICE: '#121924', // date and service pills
+  MENU:    '#181f2a', // pop-up menus, attach menu, tooltips
 };
 const T = '#00000000'; // fully transparent: shadows, dim layers, ripples
 
@@ -48,8 +49,9 @@ const overrides = {
   profileBg: K.BOX, emojiPanBg: K.BOX, emojiPanCategories: K.BOX, emojiPanBgOver: K.HOVER,
   // messages
   msgInBg: K.MSGIN, msgOutBg: K.MSGOUT, msgServiceBg: K.SERVICE, msgServiceBgSelected: '#2b5a8a',
-  // popup menus are separate windows and stay solid
-  menuBg: '#1a2230', menuBgOver: '#253042', menuBgRipple: '#253042',
+  // pop-up menus (separate windows, the engine handles them too), tooltips
+  menuBg: K.MENU, menuBgOver: K.HOVER, menuBgRipple: T, menuSeparatorFg: '#ffffff1a',
+  tooltipBg: K.MENU, tooltipBorderFg: K.MENU,
   // shadows, dim layers and outlines would cut through the glass: remove them
   shadowFg: T, windowShadowFg: T, slideFadeOutBg: T, titleShadow: T, layerBg: T,
   historyToDownShadow: T, searchedBarBg: K.PANEL, historyUnreadBarBg: K.SERVICE, historyToDownBg: K.FIELD, historyToDownBgOver: K.HOVER, botKbBg: K.FIELD, botKbDownBg: K.HOVER, historyUnreadBarBorder: T, filterInputBorderFg: T,
