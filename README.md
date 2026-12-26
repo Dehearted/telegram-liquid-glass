@@ -28,7 +28,8 @@
 ## Requirements
 
 - Windows 11 (tested). Windows 10 version 1903 or newer should work but is untested.
-- Telegram Desktop, from the [Microsoft Store](https://apps.microsoft.com/detail/9nztwsqntd0s) or [telegram.org](https://desktop.telegram.org/)
+- Telegram Desktop, from the [Microsoft Store](https://apps.microsoft.com/detail/9nztwsqntd0s) or [telegram.org](https://desktop.telegram.org/). **Telegram 7.5.2 and newer needs Liquid Glass 1.1.1 or newer.**
+- A graphics card that Telegram can use. Most virtual machines don't have one: Telegram works there, but stays without glass.
 - **Transparency effects** turned on: Windows Settings → Personalization → Colors (the setup app can turn this on for you)
 
 Nothing else is needed: no Windhawk, no other tools.
@@ -38,7 +39,7 @@ Nothing else is needed: no Windhawk, no other tools.
 1. Download **`TelegramLiquidGlass.exe`** from the [latest release](../../releases/latest).
 2. Run it and click **Install**. When it asks, let it restart Telegram.
    - Windows may show *"Windows protected your PC"* because the app is new and not code-signed. Click **More info → Run anyway**.
-3. In Telegram, open **Settings → Advanced → ANGLE graphics backend** and choose **Direct3D 11** (Auto also works). Telegram restarts.
+3. In Telegram, open **Settings → Advanced → ANGLE graphics backend** and choose **Direct3D 11** (**Auto** also works). Telegram restarts.
 4. Apply the theme: send **`LiquidGlass.tdesktop-theme`** to your **Saved Messages** in Telegram, click it, press **Apply this theme**, then **Keep changes**. (Older Telegram versions also have *Settings → Chat Settings → Choose from file*.)
    - The setup app's **Show theme file** button opens the folder that contains it. It is also attached to every release.
 
@@ -64,13 +65,13 @@ Everything is removed: the program folder, the startup entry, the Start menu sho
 
 ## How it works
 
-Telegram Desktop draws its whole window with Direct3D 11 (through ANGLE), and Windows always shows such windows as solid. That is why blur tools like Mica For Everyone or Windhawk's Translucent Windows can't make Telegram see-through.
+Telegram Desktop draws its whole window with Direct3D 11, and every picture it draws is solid. That is why blur tools like Mica For Everyone or Windhawk's Translucent Windows can't make Telegram see-through.
 
 Telegram Liquid Glass loads a small engine (`TelegramLiquidGlass.dll`) into Telegram:
 
 1. The **Liquid Glass theme** paints every surface that should become glass (chat list, chat background, bubbles, dialogs, …) in its own exact "key" color.
-2. When Telegram creates its window surface, the engine gives Telegram an off-screen surface instead.
-3. For every frame, a tiny **GPU shader** turns the key colors into see-through glass. Antialiased edges of text and icons are blended correctly, and photos and other content are left untouched. The result is presented with real transparency through DirectComposition.
+2. When Telegram creates its window surface, the engine steps in. Up to Telegram 7.5.1 it gives Telegram an off-screen surface instead and shows the result itself. Since 7.5.2 Telegram's own surface can hold transparency, so the glass is drawn right into it.
+3. For every frame, a tiny **GPU shader** turns the key colors into see-through glass. Antialiased edges of text and icons are blended correctly, and photos and other content are left untouched. The result is shown with real transparency through DirectComposition.
 4. Windows blurs whatever is behind the window and puts the glass frame on top.
 5. A pixel only counts as glass when it is part of a glass area, so dark pixels in photos, stickers and avatars that happen to share a glass colour stay solid. Fades between two glass surfaces, and the soft shadows around panels, are recognised too, so dialogs and menus open without flashing solid.
 6. Right-click menus and tooltips are separate windows that Telegram draws on the CPU. The engine runs the same transform on their image, and each part of the menu gets its own small rounded blur window underneath, so the blur follows the menu's shape.
@@ -86,7 +87,8 @@ Files live in `%LOCALAPPDATA%\Programs\TelegramLiquidGlass`: `settings.ini` hold
 | Problem | Fix |
 |---|---|
 | Telegram looks dark but not see-through | Turn on Transparency effects (Windows Settings → Personalization → Colors). Some battery-saver modes turn it off. |
-| Telegram looks normal, no glass at all | Make sure the ANGLE graphics backend is **Direct3D 11** or **Auto**, not *Disabled* or *OpenGL*. Then click **Restart Telegram** in the app. |
+| Telegram looks normal, no glass at all | Telegram 7.5.2 and newer needs Liquid Glass **1.1.1** or newer. Then make sure the ANGLE graphics backend is **Direct3D 11** or **Auto**, not *Disabled*, and click **Restart Telegram** in the app. |
+| `engine.log` says *no glass: Telegram draws its window without Direct3D 11* | Telegram isn't using the graphics card. That is normal in a virtual machine without one. On a real PC, check the ANGLE setting above, and in *Settings → Advanced → Experimental settings* keep *Use Qt RHI renderer* on and *Force ANGLE renderer* off. |
 | Some areas are solid | Make sure the **Liquid Glass** theme is applied (step 4). Chats with their own custom wallpaper keep that wallpaper. |
 | The app says *helper NOT running* | Click **Reinstall / Update**. If it keeps stopping, your antivirus may be blocking it: see below. |
 | Antivirus warning | The app loads its engine into Telegram, which some antivirus programs flag. Everything is open source here, and you can build it yourself (see below). |

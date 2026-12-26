@@ -2,7 +2,7 @@
 // @id              telegram-liquid-glass
 // @name            Telegram Liquid Glass
 // @description     Makes Telegram Desktop see-through frosted glass (needs the Liquid Glass theme and ANGLE = Direct3D 11)
-// @version         1.1.0
+// @version         1.1.1
 // @author          Dehearted
 // @github          https://github.com/Dehearted
 // @homepage        https://github.com/Dehearted/telegram-liquid-glass
@@ -53,16 +53,18 @@ After enabling, disabling or changing the mod, restart Telegram.
 // How it works
 // ------------
 // The Liquid Glass theme paints every glass surface (chat list, chat background,
-// bubbles, dialogs, ...) in a unique "key" colour. Telegram renders through ANGLE
-// (Direct3D 11) into a swap chain for its window; DWM always shows such swap
-// chains as opaque. So:
-//   1. When Telegram creates the swap chain for its main window we hand it an
-//      off-screen composition swap chain instead. The window itself then has no
-//      opaque surface.
-//   2. On every Present we copy the frame, run a small pixel shader that turns
-//      the key colours into premultiplied glass colours with alpha, and present
-//      the result through our own DirectComposition swap chain on the window.
-//   3. DWM blurs whatever is behind the window (accent blur) and composites our
+// bubbles, dialogs, ...) in a unique "key" colour. Telegram renders with
+// Direct3D 11 and shows its frames in one of two ways:
+//   A. Telegram 7.5.1 and older (and ANGLE): a swap chain for the window itself.
+//      DWM always shows those as opaque, so we hand Telegram an off-screen swap
+//      chain instead and show the result through our own DirectComposition swap
+//      chain on the window.
+//   B. Telegram 7.5.2 and newer: a DirectComposition swap chain with an alpha
+//      channel, which can be see-through as it is. We only change its frames.
+// Either way:
+//   1. On every Present we copy the frame and run a small pixel shader that turns
+//      the key colours into premultiplied glass colours with alpha.
+//   2. DWM blurs whatever is behind the window (accent blur) and composites the
 //      frame on top of it.
 // Everything runs on the GPU; the cost is one full-window copy and draw per frame.
 // The key table below must match the theme (see theme-src/make-theme.js).
@@ -161,13 +163,32 @@ float3 kcol(int i) { return key[i].rgb / 255.0; }
 
 // Pass 1: the glass map. A pixel is glass only when it is part of a glass area
 // (at least 8 of the 24 pixels around it have a glass colour, any of them, so
-// thin slivers between two glass surfaces count). Photos, stickers and avatars
-// can contain single pixels that happen to have a glass colour; those must stay
-// solid.
+// thin slivers between two glass surfaces count) or a gap in text on glass.
+// Photos, stickers and avatars can contain single pixels that happen to have a
+// glass colour; those must stay solid.
 Texture2D<float> kmap : register(t3);
 Texture2D<float> kraw : register(t4);       // pass 0: findKey per pixel (index + 1)
 float pskraw(float4 pos : SV_Position) : SV_Target {
     return (findKey(src.Load(int3(int2(pos.xy), 0)).rgb) + 1) / 255.0;
+}
+// Gaps in text and icons (inside an "e", between two letters) are too small to be
+// an area, but the same glass goes on at both sides: above and below, or left and
+// right. Five pixels in a row there tell a surface from single pixels.
+bool isGap(int2 p, float k) {
+    [loop] for (int d = 0; d < 2; d++) {
+        int2 along = d ? int2(1, 0) : int2(0, 1), across = d ? int2(0, 1) : int2(1, 0);
+        int sides = 0;
+        [loop] for (int side = -1; side <= 1; side += 2) {
+            [loop] for (int s = 2; s <= 24; s++) {
+                int2 q = p + along * side * s;
+                bool row = true;
+                [unroll] for (int t = -2; t <= 2; t++) if (kraw.Load(int3(q + across * t, 0)) != k) row = false;
+                if (row) { sides++; break; }
+            }
+        }
+        if (sides == 2) return true;
+    }
+    return false;
 }
 float pskey(float4 pos : SV_Position) : SV_Target {
     int2 p = int2(pos.xy);
@@ -177,7 +198,8 @@ float pskey(float4 pos : SV_Position) : SV_Target {
     [unroll] for (int dy = -2; dy <= 2; dy++)
         [unroll] for (int dx = -2; dx <= 2; dx++)
             if ((dx != 0 || dy != 0) && kraw.Load(int3(p + int2(dx, dy), 0)) > 0) n++;
-    return n >= 8 ? k : 0;
+    [branch] if (n >= 8) return k;        // "||" would run isGap for every pixel
+    return isGap(p, k) ? k : 0;
 }
 int keyAt(int2 q) { return (int)(kmap.Load(int3(q, 0)) * 255.0 + 0.5) - 1; }
 
@@ -342,14 +364,15 @@ static bool CompileShaders() {
 
 // ---------------------------------------------------------------- windows
 static std::mutex g_wndMx;
-static std::vector<HWND> g_glassWnds, g_otherWnds;
+static std::vector<HWND> g_glassWnds;
 
 static bool IsMainWindow(HWND h) {
     if (!h || GetAncestor(h, GA_ROOT) != h) return false;
     DWORD pid = 0; GetWindowThreadProcessId(h, &pid);
     if (pid != GetCurrentProcessId()) return false;
     LONG st = GetWindowLongW(h, GWL_STYLE), ex = GetWindowLongW(h, GWL_EXSTYLE);
-    if (!(st & WS_CAPTION) || (st & WS_CHILD) || (ex & (WS_EX_LAYERED | WS_EX_TOOLWINDOW))) return false;
+    // WS_EX_NOREDIRECTIONBITMAP: windows Telegram itself makes translucent (photo viewer, calls).
+    if (!(st & WS_CAPTION) || (st & WS_CHILD) || (ex & (WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOREDIRECTIONBITMAP))) return false;
     wchar_t cls[64] = {};
     GetClassNameW(h, cls, 64);
     return wcsncmp(cls, L"Qt", 2) == 0;
@@ -375,10 +398,34 @@ static void SetAccent(HWND h, int state) {
     swca(h, &d);
 }
 
+// The client area, seen from the window's corner.
+static RECT ClientInWindow(HWND h) {
+    RECT w = {}, c = {};
+    POINT o = {};
+    GetWindowRect(h, &w);
+    GetClientRect(h, &c);
+    ClientToScreen(h, &o);
+    OffsetRect(&c, o.x - w.left, o.y - w.top);
+    return c;
+}
+// True with Telegram's option "Use system window frame".
+static bool HasSystemTitle(HWND h) {
+    return ClientInWindow(h).top > GetSystemMetricsForDpi(SM_CYCAPTION, GetDpiForWindow(h));
+}
+// A title bar drawn by Windows becomes glass when the frame reaches over the whole
+// window. Telegram's own title bar (the default) is part of its frames, and there
+// Windows' buttons would shine through next to Telegram's. One row of pixels is
+// enough then: it keeps Windows from drawing a dark line at the top edge.
+static HRESULT ExtendFrame(HWND h, bool systemTitle) {
+    MARGINS m = systemTitle ? MARGINS{-1, -1, -1, -1} : MARGINS{0, 0, 1, 0};
+    return DwmExtend_orig(h, &m);
+}
+
 static void ApplyWindowGlass(HWND h, bool on) {
-    MARGINS m = on ? MARGINS{-1, -1, -1, -1} : MARGINS{0, 0, 0, 0};
-    DwmExtend_orig(h, &m);
-    if (on) {
+    if (!on) {
+        MARGINS none = {};
+        DwmExtend_orig(h, &none);
+    } else {        // the frame follows with the first picture, see GlassPresent
         BOOL dark = TRUE;
         DwmSetAttr_orig(h, 20 /*DWMWA_USE_IMMERSIVE_DARK_MODE*/, &dark, sizeof dark);
         int none = 1;   // DWMSBT_NONE: the accent blur below does the work
@@ -395,23 +442,22 @@ static void ApplyWindowGlass(HWND h, bool on) {
     DeleteObject(rgn);
 }
 
+// Called when Telegram creates a surface for a window: should that be glass?
 static bool EnsureGlass(HWND h) {
+    bool ok = IsMainWindow(h), known;
     {
         std::lock_guard<std::mutex> l(g_wndMx);
-        if (Contains(g_glassWnds, h)) return true;
-        if (Contains(g_otherWnds, h)) return false;
+        known = Contains(g_glassWnds, h);
+        // Closed windows, and handles Windows has given to another window since.
+        std::erase_if(g_glassWnds, [&](HWND x) { return !IsWindow(x) || (x == h && !ok); });
+        if (ok && !known) g_glassWnds.push_back(h);
     }
-    bool ok = IsMainWindow(h);
-    {
-        std::lock_guard<std::mutex> l(g_wndMx);
-        (ok ? g_glassWnds : g_otherWnds).push_back(h);
-    }
-    if (ok) { ApplyWindowGlass(h, true); Wh_Log(L"glass window %p", h); }
+    if (ok && !known) { ApplyWindowGlass(h, true); Wh_Log(L"glass window %p", h); }
     return ok;
 }
 
 HRESULT WINAPI DwmExtend_hook(HWND h, const MARGINS* m) {
-    if (!g_unloading && IsGlassWindow(h)) { MARGINS g = {-1, -1, -1, -1}; return DwmExtend_orig(h, &g); }
+    if (!g_unloading && IsGlassWindow(h)) return IsIconic(h) ? S_OK : ExtendFrame(h, HasSystemTitle(h));
     return DwmExtend_orig(h, m);
 }
 HRESULT WINAPI DwmSetAttr_hook(HWND h, DWORD attr, LPCVOID v, DWORD cb) {
@@ -421,13 +467,14 @@ HRESULT WINAPI DwmSetAttr_hook(HWND h, DWORD attr, LPCVOID v, DWORD cb) {
 
 // ---------------------------------------------------------------- GPU state
 struct GpuState {
-    IDXGISwapChain* angle = nullptr;      // Telegram's (off-screen) swap chain
+    IDXGISwapChain* angle = nullptr;      // Telegram's swap chain (way A: off-screen)
     HWND hwnd = nullptr;
+    bool inPlace = false;                 // way B: the glass is drawn into Telegram's own frames
     bool glass = false;                   // false: pass-through (Telegram shown as normal)
     ID3D11Device* dev = nullptr;
     ID3D11DeviceContext1* ctx = nullptr;
     ID3DDeviceContextState* state = nullptr;
-    IDXGISwapChain1* comp = nullptr;      // our premultiplied output
+    IDXGISwapChain1* comp = nullptr;      // our premultiplied output (way A only, like the next three)
     IDCompositionDevice* dcomp = nullptr;
     IDCompositionTarget* target = nullptr;
     IDCompositionVisual* visual = nullptr;
@@ -444,16 +491,18 @@ struct GpuState {
     ID3D11Texture2D* km = nullptr;        // glass map (R8: key index + 1)
     ID3D11ShaderResourceView* kmSrv = nullptr;
     ID3D11RenderTargetView* kmRtv = nullptr;
-    ID3D11Texture2D* out = nullptr;       // our output, copied to the swap chain
+    ID3D11Texture2D* out = nullptr;       // our output, copied to the swap chain that is shown
     ID3D11RenderTargetView* outRtv = nullptr;
     UINT w = 0, h = 0;
     int constsVersion = 0;
     UINT frames = 0;
     RECT lastClient = {};
+    int systemTitle = -1;                 // what the window frame is set up for (-1: nothing yet)
 };
 static std::mutex g_gpuMx;
 static std::vector<GpuState*> g_gpu;
 static thread_local bool t_inOurPresent;
+static thread_local bool t_ourSetup;      // our own calls to the hooked creation functions
 
 template <class T> static void SafeRelease(T*& p) { if (p) { p->Release(); p = nullptr; } }
 
@@ -468,7 +517,9 @@ static bool SetupComposition(GpuState* s, IUnknown* content) {
     HRESULT hr = s->dev->QueryInterface(__uuidof(IDXGIDevice), (void**)&xd);
     if (SUCCEEDED(hr)) hr = DCompositionCreateDevice(xd, __uuidof(IDCompositionDevice), (void**)&s->dcomp);
     SafeRelease(xd);
+    t_ourSetup = true;
     if (SUCCEEDED(hr)) hr = s->dcomp->CreateTargetForHwnd(s->hwnd, TRUE, &s->target);
+    t_ourSetup = false;
     if (SUCCEEDED(hr)) hr = s->dcomp->CreateVisual(&s->visual);
     if (SUCCEEDED(hr)) hr = s->visual->SetContent(content);
     if (SUCCEEDED(hr)) hr = s->target->SetRoot(s->visual);
@@ -501,6 +552,8 @@ static bool SetupGlass(GpuState* s) {
     DXGI_SWAP_CHAIN_DESC od;
     if (FAILED(s->angle->GetDesc(&od))) return false;
     s->w = od.BufferDesc.Width; s->h = od.BufferDesc.Height;
+    if (s->inPlace) return true;          // Telegram's own swap chain is shown
+
     IDXGIDevice* xd = nullptr; IDXGIAdapter* ad = nullptr; IDXGIFactory2* fac = nullptr;
     s->dev->QueryInterface(__uuidof(IDXGIDevice), (void**)&xd);
     if (xd) xd->GetAdapter(&ad);
@@ -509,7 +562,9 @@ static bool SetupGlass(GpuState* s) {
     d.Width = s->w; d.Height = s->h; d.Format = DXGI_FORMAT_B8G8R8A8_UNORM; d.SampleDesc.Count = 1;
     d.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT; d.BufferCount = 2; d.Scaling = DXGI_SCALING_STRETCH;
     d.SwapEffect = DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL; d.AlphaMode = DXGI_ALPHA_MODE_PREMULTIPLIED;
+    t_ourSetup = true;
     hr = fac ? fac->CreateSwapChainForComposition(s->dev, &d, nullptr, &s->comp) : E_FAIL;
+    t_ourSetup = false;
     SafeRelease(fac); SafeRelease(ad); SafeRelease(xd);
     if (FAILED(hr)) { Wh_Log(L"output swap chain failed %lx", hr); return false; }
     return SetupComposition(s, s->comp);
@@ -530,7 +585,7 @@ static bool CreateTargets(GpuState* s, const D3D11_TEXTURE2D_DESC& td) {
     kd.Format = DXGI_FORMAT_R8_UNORM;
     kd.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
     D3D11_TEXTURE2D_DESC od = kd;
-    od.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    od.Format = s->inPlace ? td.Format : DXGI_FORMAT_B8G8R8A8_UNORM;   // same as the buffer it is copied to
     od.BindFlags = D3D11_BIND_RENDER_TARGET;
     if (FAILED(s->dev->CreateTexture2D(&cd, nullptr, &s->raw)) ||
         FAILED(s->dev->CreateShaderResourceView(s->raw, nullptr, &s->rawSrv)) ||
@@ -554,6 +609,20 @@ static void ReleaseGlassObjects(GpuState* s) {
     SafeRelease(s->state); SafeRelease(s->ctx);
 }
 
+// Forgets what belongs to a swap chain or window that is being replaced (Telegram
+// makes a new one after a graphics driver reset) and to closed windows. Swap chains
+// are told apart by address, and a new one can get the address of an old one.
+static void DropStates(IDXGISwapChain* sc, HWND hwnd) {
+    std::erase_if(g_gpu, [&](GpuState* s) {
+        if (s->angle != sc && s->hwnd != hwnd && IsWindow(s->hwnd)) return false;
+        ReleaseGlassObjects(s);
+        SafeRelease(s->visual); SafeRelease(s->target); SafeRelease(s->dcomp);
+        SafeRelease(s->comp); SafeRelease(s->dev);
+        delete s;
+        return true;
+    });
+}
+
 // Debug aid (standalone engine only): when "<dir>dump.req" exists, the next
 // frame's input and output are written next to it as BMP files.
 static wchar_t g_dumpDir[MAX_PATH];
@@ -575,44 +644,51 @@ static void WriteBmp(const wchar_t* path, const uint8_t* bits, UINT pitch, UINT 
 static void DumpTexture(GpuState* s, ID3D11Texture2D* tex, const wchar_t* name) {
     D3D11_TEXTURE2D_DESC d;
     tex->GetDesc(&d);
-    d.BindFlags = 0; d.MiscFlags = 0; d.CPUAccessFlags = D3D11_CPU_ACCESS_READ; d.Usage = D3D11_USAGE_STAGING;
+    d.BindFlags = 0; d.MiscFlags = 0; d.CPUAccessFlags = D3D11_CPU_ACCESS_READ | D3D11_CPU_ACCESS_WRITE; d.Usage = D3D11_USAGE_STAGING;
     ID3D11Texture2D* st = nullptr;
     if (FAILED(s->dev->CreateTexture2D(&d, nullptr, &st))) return;
     s->ctx->CopyResource(st, tex);
     D3D11_MAPPED_SUBRESOURCE m;
-    if (SUCCEEDED(s->ctx->Map(st, 0, D3D11_MAP_READ, 0, &m))) {
+    if (SUCCEEDED(s->ctx->Map(st, 0, D3D11_MAP_READ_WRITE, 0, &m))) {
         wchar_t p[MAX_PATH];
         swprintf(p, MAX_PATH, L"%ls%ls", g_dumpDir, name);
+        if (d.Format == DXGI_FORMAT_R8G8B8A8_UNORM)      // BMP files are BGRA
+            for (UINT y = 0; y < d.Height; y++) {
+                uint8_t* q = (uint8_t*)m.pData + (size_t)y * m.RowPitch;
+                for (UINT x = 0; x < d.Width; x++, q += 4) std::swap(q[0], q[2]);
+            }
         WriteBmp(p, (const uint8_t*)m.pData, m.RowPitch, d.Width, d.Height);
         s->ctx->Unmap(st, 0);
     }
     st->Release();
 }
 
-// Creates the state for one of our off-screen swap chains. If glass can't be set
-// up, Telegram's own swap chain is shown through DirectComposition instead, so
-// the window never ends up blank.
-static GpuState* CreateState(IDXGISwapChain* sc, HWND hwnd) {
+// Creates the state for a glass window's swap chain. If glass can't be set up, an
+// off-screen one (way A) is shown through DirectComposition as it is, so the
+// window never ends up blank; in way B Telegram shows it anyway.
+static GpuState* CreateState(IDXGISwapChain* sc, HWND hwnd, bool inPlace) {
+    DropStates(sc, hwnd);
     GpuState* s = new GpuState();
-    s->angle = sc; s->hwnd = hwnd;
+    s->angle = sc; s->hwnd = hwnd; s->inPlace = inPlace;
     ID3D11Texture2D* bb = nullptr;
     if (SUCCEEDED(sc->GetBuffer(0, __uuidof(ID3D11Texture2D), (void**)&bb))) { bb->GetDevice(&s->dev); bb->Release(); }
     if (s->dev && g_vsBlob && SetupGlass(s)) {
         s->glass = true;
-        Wh_Log(L"glass ready for %p (%ux%u)", hwnd, s->w, s->h);
+        Wh_Log(L"glass ready for %p (%ux%u%ls)", hwnd, s->w, s->h, inPlace ? L", in place" : L"");
     } else {
         Wh_Log(L"glass unavailable for %p, showing Telegram normally", hwnd);
         ReleaseGlassObjects(s);
         SafeRelease(s->comp);
-        if (s->visual) { s->visual->SetContent(sc); s->dcomp->Commit(); }
-        else if (s->dev) { SafeRelease(s->target); SafeRelease(s->dcomp); SetupComposition(s, sc); }
+        if (!inPlace && s->visual) { s->visual->SetContent(sc); s->dcomp->Commit(); }
+        else if (!inPlace && s->dev) { SafeRelease(s->target); SafeRelease(s->dcomp); SetupComposition(s, sc); }
     }
     g_gpu.push_back(s);
     return s;
 }
 
 // Draws Telegram's frame through the glass shader and presents it. Returns false
-// if the original Present should run instead.
+// if the original Present should run: when nothing could be drawn, and in way B,
+// where Telegram's own (now glass) frame is what gets shown.
 static bool GlassPresent(GpuState* s, UINT sync, HRESULT* out) {
     ID3D11Texture2D* bb = nullptr;
     if (FAILED(s->angle->GetBuffer(0, __uuidof(ID3D11Texture2D), (void**)&bb))) return false;
@@ -621,7 +697,7 @@ static bool GlassPresent(GpuState* s, UINT sync, HRESULT* out) {
     if (td.SampleDesc.Count != 1) { bb->Release(); return false; }
     if (td.Width != s->w || td.Height != s->h) {
         s->w = td.Width; s->h = td.Height;
-        s->comp->ResizeBuffers(2, s->w, s->h, DXGI_FORMAT_B8G8R8A8_UNORM, 0);
+        if (!s->inPlace) s->comp->ResizeBuffers(2, s->w, s->h, DXGI_FORMAT_B8G8R8A8_UNORM, 0);
     }
     if (s->raw) {
         D3D11_TEXTURE2D_DESC cd;
@@ -629,10 +705,11 @@ static bool GlassPresent(GpuState* s, UINT sync, HRESULT* out) {
         if (cd.Width != td.Width || cd.Height != td.Height || cd.Format != td.Format) ReleaseTargets(s);
     }
     if (!s->raw && !CreateTargets(s, td)) { bb->Release(); return false; }
-    ID3D11Texture2D* obb = nullptr;
-    if (FAILED(s->comp->GetBuffer(0, __uuidof(ID3D11Texture2D), (void**)&obb))) { bb->Release(); return false; }
+    ID3D11Texture2D* obb = bb;            // where the glass frame goes
+    if (s->inPlace) bb->AddRef();
+    else if (FAILED(s->comp->GetBuffer(0, __uuidof(ID3D11Texture2D), (void**)&obb))) { bb->Release(); return false; }
 
-    // Our own pipeline state, so ANGLE's cached state is untouched.
+    // Our own pipeline state, so Telegram's cached state is untouched.
     ID3DDeviceContextState* prev = nullptr;
     s->ctx->SwapDeviceContextState(s->state, &prev);
     s->ctx->CopyResource(s->raw, bb);
@@ -687,13 +764,15 @@ static bool GlassPresent(GpuState* s, UINT sync, HRESULT* out) {
     obb->Release(); bb->Release();
 
     // Keep the window's own GDI surface transparent (black = alpha 0); Windows can
-    // leave stale opaque pixels in it after resizes.
-    RECT rc;
-    GetClientRect(s->hwnd, &rc);
+    // leave stale opaque pixels in it after resizes and when the frame changes.
+    RECT rc = ClientInWindow(s->hwnd);
     if (s->frames < 60 || s->frames % 240 == 0 || !EqualRect(&rc, &s->lastClient)) {
         HDC dc = GetDC(s->hwnd);
-        if (dc) { FillRect(dc, &rc, (HBRUSH)GetStockObject(BLACK_BRUSH)); ReleaseDC(s->hwnd, dc); }
+        RECT all = {0, 0, rc.right - rc.left, rc.bottom - rc.top};
+        if (dc) { FillRect(dc, &all, (HBRUSH)GetStockObject(BLACK_BRUSH)); ReleaseDC(s->hwnd, dc); }
         s->lastClient = rc;
+        int title = HasSystemTitle(s->hwnd);        // can be switched any time
+        if (title != s->systemTitle && !IsIconic(s->hwnd)) { ExtendFrame(s->hwnd, title); s->systemTitle = title; }
     }
     s->frames++;
     if (g_dumpDir[0] && g_set.debug) {     // standalone debug mode: frame rate in the log
@@ -703,6 +782,7 @@ static bool GlassPresent(GpuState* s, UINT sync, HRESULT* out) {
         if (now - t0 >= 10000) { Wh_Log(L"%.1f frames/s", (s->frames - f0) * 1000.0 / (now - t0)); t0 = now; f0 = s->frames; }
     }
 
+    if (s->inPlace) return false;
     t_inOurPresent = true;
     *out = s->comp->Present(sync ? 1 : 0, 0);
     t_inOurPresent = false;
@@ -721,9 +801,13 @@ static bool HandlePresent(IDXGISwapChain* sc, UINT sync, UINT flags, HRESULT* ou
 using Present_t = HRESULT(STDMETHODCALLTYPE*)(IDXGISwapChain*, UINT, UINT);
 using Present1_t = HRESULT(STDMETHODCALLTYPE*)(IDXGISwapChain1*, UINT, UINT, const DXGI_PRESENT_PARAMETERS*);
 using CreateSCHwnd_t = HRESULT(STDMETHODCALLTYPE*)(IDXGIFactory2*, IUnknown*, HWND, const DXGI_SWAP_CHAIN_DESC1*, const DXGI_SWAP_CHAIN_FULLSCREEN_DESC*, IDXGIOutput*, IDXGISwapChain1**);
+using CreateSCComp_t = HRESULT(STDMETHODCALLTYPE*)(IDXGIFactory2*, IUnknown*, const DXGI_SWAP_CHAIN_DESC1*, IDXGIOutput*, IDXGISwapChain1**);
+using CreateTarget_t = HRESULT(STDMETHODCALLTYPE*)(IDCompositionDevice*, HWND, BOOL, IDCompositionTarget**);
 static Present_t Present_orig;
 static Present1_t Present1_orig;
 static CreateSCHwnd_t CreateSCHwnd_orig;
+static CreateSCComp_t CreateSCComp_orig;
+static CreateTarget_t CreateTarget_orig;
 
 HRESULT STDMETHODCALLTYPE Present_hook(IDXGISwapChain* sc, UINT sync, UINT flags) {
     HRESULT hr;
@@ -736,25 +820,53 @@ HRESULT STDMETHODCALLTYPE Present1_hook(IDXGISwapChain1* sc, UINT sync, UINT fla
     return Present1_orig(sc, sync, flags, pp);
 }
 
+// Way A: Telegram asks for a swap chain for its window.
 HRESULT STDMETHODCALLTYPE CreateSCHwnd_hook(IDXGIFactory2* f, IUnknown* dev, HWND h, const DXGI_SWAP_CHAIN_DESC1* desc,
                                             const DXGI_SWAP_CHAIN_FULLSCREEN_DESC* fs, IDXGIOutput* o, IDXGISwapChain1** out) {
     if (!g_unloading && g_vsBlob && desc && out && desc->SampleDesc.Count == 1 && EnsureGlass(h)) {
-        // Off-screen swap chain for ANGLE; we show its content ourselves.
+        // Off-screen swap chain for Telegram; we show its content ourselves.
         DXGI_SWAP_CHAIN_DESC1 c = *desc;
         c.SwapEffect = DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
         if (c.BufferCount < 2) c.BufferCount = 2;
         c.Scaling = DXGI_SCALING_STRETCH;
         c.AlphaMode = DXGI_ALPHA_MODE_IGNORE;
         c.Flags &= ~(UINT)(DXGI_SWAP_CHAIN_FLAG_ALLOW_MODE_SWITCH | DXGI_SWAP_CHAIN_FLAG_GDI_COMPATIBLE);
+        t_ourSetup = true;
         HRESULT hr = f->CreateSwapChainForComposition(dev, &c, nullptr, out);
+        t_ourSetup = false;
         if (SUCCEEDED(hr)) {
             std::lock_guard<std::mutex> l(g_gpuMx);
-            CreateState(*out, h);
+            CreateState(*out, h, false);
             return hr;
         }
         Wh_Log(L"off-screen swap chain failed %lx, using the normal one", hr);
     }
-    return CreateSCHwnd_orig(f, dev, h, desc, fs, o, out);
+    HRESULT hr = CreateSCHwnd_orig(f, dev, h, desc, fs, o, out);
+    if (SUCCEEDED(hr) && out && *out) { std::lock_guard<std::mutex> l(g_gpuMx); DropStates(*out, h); }
+    return hr;
+}
+
+// Way B: Telegram connects DirectComposition to its window and right after that
+// creates the swap chain to show there. The swap chain call doesn't say which
+// window it is for, so the first call notes it.
+static thread_local HWND t_targetWnd;
+HRESULT STDMETHODCALLTYPE CreateTarget_hook(IDCompositionDevice* d, HWND h, BOOL topmost, IDCompositionTarget** out) {
+    HRESULT hr = CreateTarget_orig(d, h, topmost, out);
+    if (!t_ourSetup && SUCCEEDED(hr)) t_targetWnd = !g_unloading && g_vsBlob && EnsureGlass(h) ? h : nullptr;
+    return hr;
+}
+HRESULT STDMETHODCALLTYPE CreateSCComp_hook(IDXGIFactory2* f, IUnknown* dev, const DXGI_SWAP_CHAIN_DESC1* desc, IDXGIOutput* o, IDXGISwapChain1** out) {
+    HRESULT hr = CreateSCComp_orig(f, dev, desc, o, out);
+    if (t_ourSetup || FAILED(hr) || !out || !*out) return hr;
+    HWND h = t_targetWnd;
+    t_targetWnd = nullptr;
+    if (h && desc->AlphaMode != DXGI_ALPHA_MODE_PREMULTIPLIED) {     // its frames can't be see-through
+        Wh_Log(L"no glass for %p: its surface has no alpha channel (%d)", h, (int)desc->AlphaMode);
+        h = nullptr;
+    }
+    std::lock_guard<std::mutex> l(g_gpuMx);
+    if (h) CreateState(*out, h, true); else DropStates(*out, nullptr);
+    return hr;
 }
 
 // Finds the DXGI vtable entries with a throwaway device and swap chain.
@@ -780,12 +892,19 @@ static bool HookDxgi() {
             void** vf = *(void***)f;
             ok = Wh_SetFunctionHook(vsc[8], (void*)Present_hook, (void**)&Present_orig) &&       // IDXGISwapChain::Present
                  Wh_SetFunctionHook(vsc1[22], (void*)Present1_hook, (void**)&Present1_orig) &&   // IDXGISwapChain1::Present1
-                 Wh_SetFunctionHook(vf[15], (void*)CreateSCHwnd_hook, (void**)&CreateSCHwnd_orig); // IDXGIFactory2::CreateSwapChainForHwnd
+                 Wh_SetFunctionHook(vf[15], (void*)CreateSCHwnd_hook, (void**)&CreateSCHwnd_orig) && // IDXGIFactory2::CreateSwapChainForHwnd
+                 Wh_SetFunctionHook(vf[24], (void*)CreateSCComp_hook, (void**)&CreateSCComp_orig);   // IDXGIFactory2::CreateSwapChainForComposition
         }
         SafeRelease(f); SafeRelease(sc1); SafeRelease(sc); SafeRelease(ctx); SafeRelease(dev);
     }
     DestroyWindow(w);
-    if (!ok) Wh_Log(L"could not hook DXGI (%lx)", hr);
+    if (!ok) { Wh_Log(L"could not hook DXGI (%lx)", hr); return false; }
+
+    IDCompositionDevice* dc = nullptr;
+    hr = DCompositionCreateDevice(nullptr, __uuidof(IDCompositionDevice), (void**)&dc);
+    ok = SUCCEEDED(hr) && Wh_SetFunctionHook((*(void***)dc)[6], (void*)CreateTarget_hook, (void**)&CreateTarget_orig);   // CreateTargetForHwnd
+    SafeRelease(dc);
+    if (!ok) Wh_Log(L"could not hook DirectComposition (%lx)", hr);
     return ok;
 }
 
@@ -960,8 +1079,26 @@ static void TransformPopup(PopupGlass* p) {
     p->keys.resize(n);
     int8_t* km = p->keys.data();
     for (int i = 0; i < n; i++) km[i] = (int8_t)MatchKey(px[i]);
-    // Same rule as the GPU glass map: glass only in glass areas (8 of 24 around).
+    // Same rules as the GPU glass map: glass only in glass areas (8 of 24 around)
+    // and in gaps in text (see isGap in the shader).
     std::vector<int8_t> raw(km, km + n);
+    auto isGap = [&](int x, int y, int k) {
+        auto row = [&](int qx, int qy, bool across) {
+            for (int t = -2; t <= 2; t++) {
+                int xx = across ? qx + t : qx, yy = across ? qy : qy + t;
+                if (xx < 0 || yy < 0 || xx >= w || yy >= h || raw[yy * w + xx] != k) return false;
+            }
+            return true;
+        };
+        for (int d = 0; d < 2; d++) {
+            int sides = 0;
+            for (int side = -1; side <= 1; side += 2)
+                for (int s = 2; s <= 24; s++)
+                    if (row(d ? x + side * s : x, d ? y : y + side * s, d == 0)) { sides++; break; }
+            if (sides == 2) return true;
+        }
+        return false;
+    };
     for (int y = 0; y < h; y++)
         for (int x = 0; x < w; x++) {
             int k = raw[y * w + x];
@@ -972,7 +1109,7 @@ static void TransformPopup(PopupGlass* p) {
                     int xx = x + dx, yy = y + dy;
                     if ((dx || dy) && xx >= 0 && yy >= 0 && xx < w && yy < h && raw[yy * w + xx] >= 0) same++;
                 }
-            if (same < 8) km[y * w + x] = -1;
+            if (same < 8 && !isGap(x, y, k)) km[y * w + x] = -1;
         }
     for (int y = 0; y < h; y++) {
         for (int x = 0; x < w; x++) {

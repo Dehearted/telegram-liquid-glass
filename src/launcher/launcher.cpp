@@ -27,7 +27,7 @@
 #include "resource.h"
 
 #define APP_NAME      L"Telegram Liquid Glass"
-#define APP_VERSION   L"1.1.0"
+#define APP_VERSION   L"1.1.1"
 #define APP_PUBLISHER L"Dehearted"
 #define APP_URL       L"https://github.com/Dehearted/telegram-liquid-glass"
 static const wchar_t kStoreFamily[] = L"TelegramMessengerLLP.TelegramDesktop_t4vj0pshhgkwm";

@@ -73,13 +73,38 @@ static BOOL WINAPI CreateProcessW_hook(LPCWSTR app, LPWSTR cmd, LPSECURITY_ATTRI
     return r;
 }
 
+// Telegram draws its window with the CPU when it finds no graphics card it can use
+// (most virtual machines) or when that is set in its options. Then there is no
+// surface that could become glass, and only this note in the log tells why.
+// Returns 1 while a window is open like that, 0 while there is no window, -1 when
+// Telegram does use the graphics card.
+static int WindowWithoutSurface() {
+    { std::lock_guard<std::mutex> l(g_gpuMx); if (!g_gpu.empty()) return -1; }
+    bool open = false;
+    EnumWindows([](HWND h, LPARAM p) -> BOOL {
+        if (!IsWindowVisible(h) || IsIconic(h) || !IsMainWindow(h)) return TRUE;
+        *(bool*)p = true;
+        return FALSE;
+    }, (LPARAM)&open);
+    return open;
+}
+
 // Re-reads settings.ini when it changes.
 static DWORD WINAPI SettingsWatcher(LPVOID) {
     FILETIME last = {};
     WIN32_FILE_ATTRIBUTE_DATA a;
     if (GetFileAttributesExW(g_ini, GetFileExInfoStandard, &a)) last = a.ftLastWriteTime;
+    int waited = 0;         // seconds a window has been open without a surface; -1: settled
     for (;;) {
         Sleep(1000);
+        if (waited >= 0) {
+            int w = WindowWithoutSurface();
+            waited = w > 0 ? waited + 1 : w;
+            if (waited == 15) {
+                Wh_Log(L"no glass: Telegram draws its window without Direct3D 11 (no usable graphics card, or switched off in Telegram's settings)");
+                waited = -1;
+            }
+        }
         if (!GetFileAttributesExW(g_ini, GetFileExInfoStandard, &a)) continue;
         if (CompareFileTime(&a.ftLastWriteTime, &last) == 0) continue;
         last = a.ftLastWriteTime;
